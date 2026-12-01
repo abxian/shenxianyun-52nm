@@ -262,20 +262,39 @@ async function getLatestReleaseVersion() {
     process.env.https_proxy
   if (httpProxy) options.agent = new HttpsProxyAgent(httpProxy)
 
-  try {
-    const response = await fetch(META_VERSION_URL, {
-      ...options,
-      method: 'GET',
-    })
-    if (!response.ok)
-      throw new Error(`Failed to fetch ${META_VERSION_URL}: ${response.status}`)
-    META_VERSION = (await response.text()).trim()
-    log_info(`Latest release version: ${META_VERSION}`)
-    await setCachedVersion('META_VERSION', META_VERSION)
-  } catch (err) {
-    log_error('Error fetching latest release version:', err.message)
-    process.exit(1)
+  const sources = [
+    {
+      url: META_VERSION_URL,
+      read: async (response) => (await response.text()).trim(),
+    },
+    {
+      url: 'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest',
+      read: async (response) => (await response.json()).tag_name,
+    },
+  ]
+  const failures = []
+  for (const source of sources) {
+    try {
+      const response = await fetch(source.url, {
+        ...options,
+        method: 'GET',
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const version = await source.read(response)
+      if (typeof version !== 'string' || !/^v\d+\.\d+\.\d+$/.test(version))
+        throw new Error('Invalid stable version')
+      META_VERSION = version
+      log_info(`Latest release version: ${META_VERSION}`)
+      await setCachedVersion('META_VERSION', META_VERSION)
+      return
+    } catch (error) {
+      failures.push(`${source.url}: ${error.message}`)
+    }
   }
+  throw new Error(
+    `Error fetching latest release version: ${failures.join(' | ')}`,
+  )
 }
 
 // =======================
