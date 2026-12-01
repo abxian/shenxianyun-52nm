@@ -139,8 +139,7 @@ test('desktop device identity matches the real platform without changing update 
     ])
   }
   const prebuild = read('scripts/prebuild.mjs')
-    .split('async function resolveSidecar')[1]
-    .split('const sidecarPath')[0]
-  assert.match(prebuild, /scripts\/build-proxy-core\.py/)
+  assert.match(prebuild, /\['scripts\/build-proxy-core\.py', SIDECAR_HOST\]/)
   assert.doesNotMatch(prebuild, /SIDECAR_HOST\.includes\('windows'\)/)
+  assert.doesNotMatch(prebuild, /mihomo\/releases.*version\.txt/)
 })

@@ -339,7 +339,39 @@ jobs:
             target: armv7-unknown-linux-gnueabihf
             arch: armhf
     runs-on: ${{ matrix.os }}
+    # Use a clean Jammy filesystem for multiarch package resolution.
+    container: mcr.microsoft.com/powershell@sha256:62300a213a9293916333df2b014cd3a8f22fb0b0b65f2bb446aaf436bcf8c868
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install Linux cross-build dependencies
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          cat > /tmp/cross-ubuntu.list << EOF
+          deb [arch=amd64] https://mirrors.edge.kernel.org/ubuntu jammy main universe
+          deb [arch=amd64] https://mirrors.edge.kernel.org/ubuntu jammy-updates main universe
+          deb [arch=amd64] https://mirrors.edge.kernel.org/ubuntu jammy-security main universe
+          deb [arch=$PACKAGE_ARCH] https://ports.ubuntu.com/ubuntu-ports jammy main universe
+          deb [arch=$PACKAGE_ARCH] https://ports.ubuntu.com/ubuntu-ports jammy-updates main universe
+          deb [arch=$PACKAGE_ARCH] https://ports.ubuntu.com/ubuntu-ports jammy-security main universe
+          EOF
+          dpkg --add-architecture "$PACKAGE_ARCH"
+          apt_options=(-o Dir::Etc::sourcelist=/tmp/cross-ubuntu.list -o Dir::Etc::sourceparts=- -o Acquire::Retries=4)
+          apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+          case "$PACKAGE_ARCH" in
+            arm64) cross_compiler=g++-aarch64-linux-gnu ;;
+            armhf) cross_compiler=g++-arm-linux-gnueabihf ;;
+            *) exit 1 ;;
+          esac
+          apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            build-essential "$cross_compiler" ca-certificates curl file git jq patchelf pkg-config python3 rpm xz-utils \
+            "libxslt1.1:$PACKAGE_ARCH" "libwebkit2gtk-4.1-dev:$PACKAGE_ARCH" \
+            "libayatana-appindicator3-dev:$PACKAGE_ARCH" "libssl-dev:$PACKAGE_ARCH" "librsvg2-dev:$PACKAGE_ARCH"
+
       - name: Checkout Repository
         uses: actions/checkout@v6
 
@@ -387,50 +419,6 @@ jobs:
       - name: Load release artifact names
         run: node scripts/site-profile-env.mjs
 
-      - name: 'Setup for linux'
-        run: |-
-          sudo ls -lR /etc/apt/
-
-          cat > /tmp/sources.list << EOF
-          deb [arch=amd64,i386] https://mirrors.edge.kernel.org/ubuntu jammy main multiverse universe restricted
-          deb [arch=amd64,i386] https://mirrors.edge.kernel.org/ubuntu jammy-security main multiverse universe restricted
-          deb [arch=amd64,i386] https://mirrors.edge.kernel.org/ubuntu jammy-updates main multiverse universe restricted
-          deb [arch=amd64,i386] https://mirrors.edge.kernel.org/ubuntu jammy-backports main multiverse universe restricted
-
-          deb [arch=armhf,arm64] https://ports.ubuntu.com/ubuntu-ports jammy main multiverse universe restricted
-          deb [arch=armhf,arm64] https://ports.ubuntu.com/ubuntu-ports jammy-security main multiverse universe restricted
-          deb [arch=armhf,arm64] https://ports.ubuntu.com/ubuntu-ports jammy-updates main multiverse universe restricted
-          deb [arch=armhf,arm64] https://ports.ubuntu.com/ubuntu-ports jammy-backports main multiverse universe restricted
-          EOF
-
-          sudo mv /etc/apt/sources.list /etc/apt/sources.list.default
-          sudo mv /tmp/sources.list /etc/apt/sources.list
-
-          sudo dpkg --add-architecture ${{ matrix.arch }}
-          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=4 -o APT::Update::Error-Mode=any update
-
-          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=4 install -y \
-            libxslt1.1:${{ matrix.arch }} \
-            libwebkit2gtk-4.1-dev:${{ matrix.arch }} \
-            libayatana-appindicator3-dev:${{ matrix.arch }} \
-            libssl-dev:${{ matrix.arch }} \
-            patchelf:${{ matrix.arch }} \
-            librsvg2-dev:${{ matrix.arch }}
-
-      - name: 'Install aarch64 tools'
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt install -y \
-            gcc-aarch64-linux-gnu \
-            g++-aarch64-linux-gnu
-
-      - name: 'Install armv7 tools'
-        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
-        run: |
-          sudo apt install -y \
-            gcc-arm-linux-gnueabihf \
-            g++-arm-linux-gnueabihf
-
       - name: Add Rust Target
         run: |
           # Ensure cross target is installed for the pinned toolchain; fallback without explicit toolchain if needed
@@ -456,8 +444,6 @@ jobs:
 
       - name: Get Version
         run: |
-          sudo apt-get update
-          sudo apt-get install jq
           echo "VERSION=$(cat package.json | jq '.version' | tr -d '"')" >> $GITHUB_ENV
           echo "BUILDTIME=$(TZ=Asia/Shanghai date)" >> $GITHUB_ENV
 

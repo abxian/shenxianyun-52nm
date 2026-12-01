@@ -3,7 +3,6 @@ import { createHash } from 'crypto'
 import fs from 'fs'
 import fsp from 'fs/promises'
 import path from 'path'
-import zlib from 'zlib'
 
 import AdmZip from 'adm-zip'
 import { glob } from 'glob'
@@ -15,10 +14,9 @@ import { log_debug, log_error, log_info, log_success } from './utils.mjs'
 
 /**
  * Prebuild script with optimization features:
- * 1. Skip downloading mihomo core if it already exists (unless --force is used)
- * 2. Cache version information for 1 hour to avoid repeated version checks
- * 3. Use file hash to detect changes and skip unnecessary chmod/copy operations
- * 4. Use --force or -f flag to force re-download and update all resources
+ * The audited proxy core is built from its locked sources.
+ * File hashes avoid unnecessary chmod/copy operations for resources.
+ * Pass --force or -f to refresh downloadable resources.
  *
  */
 
@@ -26,7 +24,6 @@ const cwd = process.cwd()
 applySiteProfile(cwd)
 const TEMP_DIR = path.join(cwd, 'node_modules/.verge')
 const FORCE = process.argv.includes('--force') || process.argv.includes('-f')
-const VERSION_CACHE_FILE = path.join(TEMP_DIR, '.version_cache.json')
 const HASH_CACHE_FILE = path.join(TEMP_DIR, '.hash_cache.json')
 
 const PLATFORM_MAP = {
@@ -42,26 +39,10 @@ const PLATFORM_MAP = {
   'riscv64gc-unknown-linux-gnu': 'linux',
   'loongarch64-unknown-linux-gnu': 'linux',
 }
-const ARCH_MAP = {
-  'x86_64-pc-windows-msvc': 'x64',
-  'i686-pc-windows-msvc': 'ia32',
-  'aarch64-pc-windows-msvc': 'arm64',
-  'x86_64-apple-darwin': 'x64',
-  'aarch64-apple-darwin': 'arm64',
-  'x86_64-unknown-linux-gnu': 'x64',
-  'i686-unknown-linux-gnu': 'ia32',
-  'aarch64-unknown-linux-gnu': 'arm64',
-  'armv7-unknown-linux-gnueabihf': 'arm',
-  'riscv64gc-unknown-linux-gnu': 'riscv64',
-  'loongarch64-unknown-linux-gnu': 'loong64',
-}
-
 const arg1 = process.argv.slice(2)[0]
 const arg2 = process.argv.slice(2)[1]
 const target = arg1 === '--force' || arg1 === '-f' ? arg2 : arg1
-const { platform, arch } = target
-  ? { platform: PLATFORM_MAP[target], arch: ARCH_MAP[target] }
-  : process
+const platform = target ? PLATFORM_MAP[target] : process.platform
 
 const SIDECAR_HOST = target
   ? target
@@ -73,44 +54,6 @@ const RESOURCES_DIR = path.join(cwd, 'src-tauri', 'resources')
 const SIDECAR_DIR = path.join(cwd, 'src-tauri', 'sidecar')
 // Linux service binaries are bundled as externalBin sidecars (see tauri.linux.conf.json)
 const SERVICE_DIR = platform === 'linux' ? SIDECAR_DIR : RESOURCES_DIR
-
-// =======================
-// Version Cache
-// =======================
-async function loadVersionCache() {
-  try {
-    if (fs.existsSync(VERSION_CACHE_FILE)) {
-      const data = await fsp.readFile(VERSION_CACHE_FILE, 'utf-8')
-      return JSON.parse(data)
-    }
-  } catch (err) {
-    log_debug('Failed to load version cache:', err.message)
-  }
-  return {}
-}
-async function saveVersionCache(cache) {
-  try {
-    await fsp.mkdir(TEMP_DIR, { recursive: true })
-    await fsp.writeFile(VERSION_CACHE_FILE, JSON.stringify(cache, null, 2))
-    log_debug('Version cache saved')
-  } catch (err) {
-    log_debug('Failed to save version cache:', err.message)
-  }
-}
-async function getCachedVersion(key) {
-  const cache = await loadVersionCache()
-  const cached = cache[key]
-  if (cached && Date.now() - cached.timestamp < 3600000) {
-    log_info(`Using cached version for ${key}: ${cached.version}`)
-    return cached.version
-  }
-  return null
-}
-async function setCachedVersion(key, version) {
-  const cache = await loadVersionCache()
-  cache[key] = { version, timestamp: Date.now() }
-  await saveVersionCache(cache)
-}
 
 // =======================
 // Hash Cache & File Hash
@@ -169,174 +112,6 @@ async function updateHashCache(targetPath) {
 }
 
 // =======================
-// Meta maps (stable & alpha)
-// =======================
-const META_ALPHA_VERSION_URL =
-  'https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/version.txt'
-const META_ALPHA_URL_PREFIX = `https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha`
-let META_ALPHA_VERSION
-
-const META_VERSION_URL =
-  'https://github.com/MetaCubeX/mihomo/releases/latest/download/version.txt'
-const META_URL_PREFIX = `https://github.com/MetaCubeX/mihomo/releases/download`
-let META_VERSION
-
-const META_ALPHA_MAP = {
-  'win32-x64': 'mihomo-windows-amd64-v2',
-  'win32-ia32': 'mihomo-windows-386',
-  'win32-arm64': 'mihomo-windows-arm64',
-  'darwin-x64': 'mihomo-darwin-amd64-v1-go122',
-  'darwin-arm64': 'mihomo-darwin-arm64-go122',
-  'linux-x64': 'mihomo-linux-amd64-v2',
-  'linux-ia32': 'mihomo-linux-386',
-  'linux-arm64': 'mihomo-linux-arm64',
-  'linux-arm': 'mihomo-linux-armv7',
-  'linux-riscv64': 'mihomo-linux-riscv64',
-  'linux-loong64': 'mihomo-linux-loong64',
-}
-
-const META_MAP = {
-  'win32-x64': 'mihomo-windows-amd64-v2',
-  'win32-ia32': 'mihomo-windows-386',
-  'win32-arm64': 'mihomo-windows-arm64',
-  'darwin-x64': 'mihomo-darwin-amd64-v2-go122',
-  'darwin-arm64': 'mihomo-darwin-arm64-go122',
-  'linux-x64': 'mihomo-linux-amd64-v2',
-  'linux-ia32': 'mihomo-linux-386',
-  'linux-arm64': 'mihomo-linux-arm64',
-  'linux-arm': 'mihomo-linux-armv7',
-  'linux-riscv64': 'mihomo-linux-riscv64',
-  'linux-loong64': 'mihomo-linux-loong64',
-}
-
-// =======================
-// Fetch latest versions
-// =======================
-async function getLatestAlphaVersion() {
-  if (!FORCE) {
-    const cached = await getCachedVersion('META_ALPHA_VERSION')
-    if (cached) {
-      META_ALPHA_VERSION = cached
-      return
-    }
-  }
-  const options = {}
-  const httpProxy =
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy
-  if (httpProxy) options.agent = new HttpsProxyAgent(httpProxy)
-
-  try {
-    const response = await fetch(META_ALPHA_VERSION_URL, {
-      ...options,
-      method: 'GET',
-    })
-    if (!response.ok)
-      throw new Error(
-        `Failed to fetch ${META_ALPHA_VERSION_URL}: ${response.status}`,
-      )
-    META_ALPHA_VERSION = (await response.text()).trim()
-    log_info(`Latest alpha version: ${META_ALPHA_VERSION}`)
-    await setCachedVersion('META_ALPHA_VERSION', META_ALPHA_VERSION)
-  } catch (err) {
-    log_error('Error fetching latest alpha version:', err.message)
-    process.exit(1)
-  }
-}
-
-async function getLatestReleaseVersion() {
-  if (!FORCE) {
-    const cached = await getCachedVersion('META_VERSION')
-    if (cached) {
-      META_VERSION = cached
-      return
-    }
-  }
-  const options = {}
-  const httpProxy =
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy
-  if (httpProxy) options.agent = new HttpsProxyAgent(httpProxy)
-
-  const sources = [
-    {
-      url: META_VERSION_URL,
-      read: async (response) => (await response.text()).trim(),
-    },
-    {
-      url: 'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest',
-      read: async (response) => (await response.json()).tag_name,
-    },
-  ]
-  const failures = []
-  for (const source of sources) {
-    try {
-      const response = await fetch(source.url, {
-        ...options,
-        method: 'GET',
-        signal: AbortSignal.timeout(20_000),
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const version = await source.read(response)
-      if (typeof version !== 'string' || !/^v\d+\.\d+\.\d+$/.test(version))
-        throw new Error('Invalid stable version')
-      META_VERSION = version
-      log_info(`Latest release version: ${META_VERSION}`)
-      await setCachedVersion('META_VERSION', META_VERSION)
-      return
-    } catch (error) {
-      failures.push(`${source.url}: ${error.message}`)
-    }
-  }
-  throw new Error(
-    `Error fetching latest release version: ${failures.join(' | ')}`,
-  )
-}
-
-// =======================
-// Validate availability
-// =======================
-if (!META_MAP[`${platform}-${arch}`]) {
-  throw new Error(`clash meta unsupported platform "${platform}-${arch}"`)
-}
-if (!META_ALPHA_MAP[`${platform}-${arch}`]) {
-  throw new Error(`clash meta alpha unsupported platform "${platform}-${arch}"`)
-}
-
-// =======================
-// Build meta objects
-// =======================
-function clashMetaAlpha() {
-  const name = META_ALPHA_MAP[`${platform}-${arch}`]
-  const isWin = platform === 'win32'
-  const urlExt = isWin ? 'zip' : 'gz'
-  return {
-    name: 'verge-mihomo-alpha',
-    targetFile: `verge-mihomo-alpha-${SIDECAR_HOST}${isWin ? '.exe' : ''}`,
-    exeFile: `${name}${isWin ? '.exe' : ''}`,
-    zipFile: `${name}-${META_ALPHA_VERSION}.${urlExt}`,
-    downloadURL: `${META_ALPHA_URL_PREFIX}/${name}-${META_ALPHA_VERSION}.${urlExt}`,
-  }
-}
-
-function clashMeta() {
-  const name = META_MAP[`${platform}-${arch}`]
-  const isWin = platform === 'win32'
-  const urlExt = isWin ? 'zip' : 'gz'
-  return {
-    name: 'verge-mihomo',
-    targetFile: `verge-mihomo-${SIDECAR_HOST}${isWin ? '.exe' : ''}`,
-    exeFile: `${name}${isWin ? '.exe' : ''}`,
-    zipFile: `${name}-${META_VERSION}.${urlExt}`,
-    downloadURL: `${META_URL_PREFIX}/${META_VERSION}/${name}-${META_VERSION}.${urlExt}`,
-  }
-}
-
-// =======================
 // download helper (增强：status + magic bytes)
 // =======================
 async function downloadFile(url, outPath) {
@@ -383,112 +158,6 @@ async function downloadFile(url, outPath) {
 
   await fsp.writeFile(outPath, buf)
   log_success(`download finished: ${url}`)
-}
-
-// =======================
-// resolveSidecar (支持 zip / tgz / gz)
-// =======================
-async function resolveSidecar(binInfo) {
-  const { name, targetFile, zipFile, exeFile, downloadURL } = binInfo
-  if (name === 'verge-mihomo' || name === 'verge-mihomo-alpha') {
-    if (name === 'verge-mihomo') {
-      execFileSync(
-        platform === 'win32' ? 'python' : 'python3',
-        ['scripts/build-proxy-core.py', SIDECAR_HOST],
-        {
-          stdio: 'inherit',
-        },
-      )
-    }
-    return
-  }
-  const sidecarPath = path.join(SIDECAR_DIR, targetFile)
-  await fsp.mkdir(SIDECAR_DIR, { recursive: true })
-
-  if (!FORCE && fs.existsSync(sidecarPath)) {
-    log_success(`"${name}" already exists, skipping download`)
-    return
-  }
-
-  const tempDir = path.join(TEMP_DIR, name)
-  const tempZip = path.join(tempDir, zipFile)
-  const tempExe = path.join(tempDir, exeFile)
-  await fsp.mkdir(tempDir, { recursive: true })
-
-  try {
-    if (!fs.existsSync(tempZip)) {
-      await downloadFile(downloadURL, tempZip)
-    }
-
-    if (zipFile.endsWith('.zip')) {
-      const zip = new AdmZip(tempZip)
-      zip.getEntries().forEach((entry) => {
-        log_debug(`"${name}" entry: ${entry.entryName}`)
-      })
-      zip.extractAllTo(tempDir, true)
-      // 尝试按 exeFile 重命名，否则找第一个可执行文件
-      if (fs.existsSync(tempExe)) {
-        await fsp.rename(tempExe, sidecarPath)
-      } else {
-        // 搜索候选
-        const files = await fsp.readdir(tempDir)
-        const candidate = files.find(
-          (f) =>
-            f === path.basename(exeFile) ||
-            f.endsWith('.exe') ||
-            !f.includes('.'),
-        )
-        if (!candidate)
-          throw new Error(`Expected binary not found in ${tempDir}`)
-        await fsp.rename(path.join(tempDir, candidate), sidecarPath)
-      }
-      if (platform !== 'win32') execSync(`chmod 755 ${sidecarPath}`)
-      log_success(`unzip finished: "${name}"`)
-    } else if (zipFile.endsWith('.tgz')) {
-      await extract({ cwd: tempDir, file: tempZip })
-      const files = await fsp.readdir(tempDir)
-      log_debug(`"${name}" extracted files:`, files)
-      // 优先寻找给定 exeFile 或已知前缀
-      let extracted = files.find(
-        (f) =>
-          f === path.basename(exeFile) ||
-          f.startsWith('虚空终端-') ||
-          !f.includes('.'),
-      )
-      if (!extracted) extracted = files[0]
-      if (!extracted) throw new Error(`Expected file not found in ${tempDir}`)
-      await fsp.rename(path.join(tempDir, extracted), sidecarPath)
-      execSync(`chmod 755 ${sidecarPath}`)
-      log_success(`tgz processed: "${name}"`)
-    } else {
-      // .gz
-      const readStream = fs.createReadStream(tempZip)
-      const writeStream = fs.createWriteStream(sidecarPath)
-      await new Promise((resolve, reject) => {
-        readStream
-          .pipe(zlib.createGunzip())
-          .on('error', (e) => {
-            log_error(`gunzip error for ${name}:`, e.message)
-            reject(e)
-          })
-          .pipe(writeStream)
-          .on('finish', () => {
-            if (platform !== 'win32') execSync(`chmod 755 ${sidecarPath}`)
-            resolve()
-          })
-          .on('error', (e) => {
-            log_error(`write stream error for ${name}:`, e.message)
-            reject(e)
-          })
-      })
-      log_success(`gz binary processed: "${name}"`)
-    }
-  } catch (err) {
-    await fsp.rm(sidecarPath, { recursive: true, force: true })
-    throw err
-  } finally {
-    await fsp.rm(tempDir, { recursive: true, force: true })
-  }
 }
 
 async function resolveResource(binInfo) {
@@ -833,15 +502,13 @@ const resolveUnSetDnsScript = () =>
 // =======================
 const tasks = [
   {
-    name: 'verge-mihomo-alpha',
-    func: () =>
-      getLatestAlphaVersion().then(() => resolveSidecar(clashMetaAlpha())),
-    retry: 5,
-  },
-  {
     name: 'verge-mihomo',
     func: () =>
-      getLatestReleaseVersion().then(() => resolveSidecar(clashMeta())),
+      execFileSync(
+        platform === 'win32' ? 'python' : 'python3',
+        ['scripts/build-proxy-core.py', SIDECAR_HOST],
+        { stdio: 'inherit' },
+      ),
     retry: 5,
   },
   { name: 'plugin', func: resolvePlugin, retry: 5, winOnly: true },
