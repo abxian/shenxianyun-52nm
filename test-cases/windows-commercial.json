@@ -10,6 +10,7 @@
     "codex/relay-management-20261101",
     "codex/expiry-test-20261103",
     "codex/domain-distribution-20261127",
+    "codex/desktop-continuity-formal-20261201",
     "main"
   ],
   "requiredAncestor": "7e0973aa04d9c3c64a21e6804dccd21427fde5d2",
