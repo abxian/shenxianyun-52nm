@@ -79,6 +79,7 @@ const ports = () => {
     sessionStorage: { setItem: () => undefined },
     updateInFlightRef: { current: false },
     refreshApplyInFlightRef: { current: false },
+    protectActiveConfigRef: { current: false },
     autoRefreshControllerRef: { current: null },
     startupRefreshCompletedRef: { current: true },
     restrictionRef: { current: null },
@@ -147,6 +148,42 @@ test('stopped VPN receives a file move even when the timestamp version goes back
   assert.equal(p.storage.get('version'), '2')
   assert.equal(JSON.parse(p.storage.get('revision')).revision, 'moved-file')
   assert.ok(!p.events.includes('stop'))
+})
+
+test('a new revision stays pending through an online check and applies after disconnect', async () => {
+  const p = ports()
+  const check = createCheck(p)
+  p.running = true
+  p.protectActiveConfigRef.current = true
+  p.updateState = async () => ({
+    ok: true,
+    update_version: 11,
+    expires_at: '2031-01-01 00:00:00',
+    subscription_revision: 'new',
+  })
+  await check(new AbortController().signal)
+  assert.deepEqual(p.events, [])
+  assert.equal(p.storage.get('version'), '10')
+  assert.equal(JSON.parse(p.storage.get('revision')).revision, 'old')
+  p.running = false
+  p.protectActiveConfigRef.current = false
+  await check(new AbortController().signal)
+  assert.ok(p.events.includes('apply'))
+  assert.equal(p.storage.get('version'), '11')
+  assert.equal(JSON.parse(p.storage.get('revision')).revision, 'new')
+})
+
+test('a confirmed access restriction still stops a connected client', async () => {
+  const p = ports()
+  p.running = true
+  p.protectActiveConfigRef.current = true
+  p.updateState = async () => {
+    throw new AccessCodeStateError('fixture limit', true, 'traffic_limit')
+  }
+  await createCheck(p)(new AbortController().signal)
+  assert.equal(p.restrictionRef.current.reason, 'traffic_limit')
+  assert.ok(p.events.includes('stop'))
+  assert.ok(!p.events.includes('apply'))
 })
 
 test('quota exhaustion remains recoverable while stopped and restoration forces an update at equal version', async () => {

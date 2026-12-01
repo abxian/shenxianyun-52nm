@@ -248,6 +248,7 @@ test('actual startup refresh fetches same-revision nodes and only consumes succe
       restrictionRef: { current: null },
       autoRefreshControllerRef: { current: null },
       refreshApplyInFlightRef: { current: false },
+      protectActiveConfigRef: { current: false },
       localStorage: { getItem: () => 'same-code', setItem: () => {} },
       sessionStorage: { setItem: () => {} },
       CODE_STORAGE_KEY: 'code',

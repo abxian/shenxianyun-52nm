@@ -142,7 +142,7 @@ export const NodeSelectionPanel = ({
                       overflowWrap: 'anywhere',
                     }}
                   >
-                    {node.automatic ? '自动选择' : node.name}
+                    {node.name}
                   </Typography>
                   {active && (
                     <CheckCircleRounded

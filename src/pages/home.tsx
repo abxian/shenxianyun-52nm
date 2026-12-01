@@ -725,7 +725,7 @@ const isDomesticApiUrl = (url: string): boolean => {
 }
 
 // 国内 API 始终放在全局规则最前面，避免系统代理开启后又绕进代理节点。
-const ensureDomesticApiDirect = async () => {
+const ensureDomesticApiDirect = async (canApply = () => true) => {
   const content = await withRequestDeadline(
     () => readProfileFile('Merge'),
     5000,
@@ -740,6 +740,7 @@ const ensureDomesticApiDirect = async () => {
   )
     return
   if (
+    canApply() &&
     !(await saveProfileFile(
       'Merge',
       yaml.dump(pinApiDirect(data), { lineWidth: -1 }),
@@ -1091,6 +1092,13 @@ const HomePage = () => {
   const tunOn = verge?.enable_tun_mode || false
   const proxyStateMismatch = systemProxyConfigOn && !systemProxyOn
   const running = tunOn || systemProxyOn
+  const protectActiveConfig = running || systemProxyConfigOn || !verge
+  const protectActiveConfigRef = useRef(protectActiveConfig)
+  useEffect(() => {
+    protectActiveConfigRef.current = protectActiveConfig
+    if (protectActiveConfig && !refreshApplyInFlightRef.current)
+      autoRefreshControllerRef.current?.abort()
+  }, [protectActiveConfig])
   useEffect(() => {
     if (!running) {
       // eslint-disable-next-line @eslint-react/set-state-in-effect -- clear a completed async controller check when OS connectivity changes.
@@ -2647,7 +2655,14 @@ const HomePage = () => {
   // 覆盖安装会保留原来的 profile UID 和用户设置。旧 jc116 订阅失效时，
   // 换取当前签名 URL 后原位更新，避免清空配置或产生重复订阅。
   useEffect(() => {
-    if (!current?.uid || !current.url) return
+    if (
+      protectActiveConfig ||
+      busy ||
+      manualBusy ||
+      !current?.uid ||
+      !current.url
+    )
+      return
     const hostname = (() => {
       try {
         return new URL(current.url).hostname
@@ -2663,12 +2678,28 @@ const HomePage = () => {
     if (!value || legacyMigrationRef.current === migrationKey) return
     legacyMigrationRef.current = migrationKey
 
+    let disposed = false
+    let applying = false
     void (async () => {
       try {
         setStatus('正在迁移旧版订阅地址...')
         const data = await verifyCode(value, false)
         if (data.subscription_url === current.url) return
         const ruleSnapshot = await readRuleSnapshot(current.uid)
+        if (
+          disposed ||
+          protectActiveConfigRef.current ||
+          backgroundBusyRef.current ||
+          codeEntryActiveRef.current ||
+          refreshApplyInFlightRef.current
+        ) {
+          if (legacyMigrationRef.current === migrationKey)
+            legacyMigrationRef.current = ''
+          return
+        }
+        applying = true
+        refreshApplyInFlightRef.current = true
+        setBusy(true)
         await patchProfile(current.uid, {
           url: data.subscription_url,
           option: {
@@ -2699,12 +2730,25 @@ const HomePage = () => {
         setStatus('旧版订阅已迁移并更新')
       } catch {
         setStatus('旧版订阅迁移失败，请重新导入提取码')
+      } finally {
+        if (applying) {
+          refreshApplyInFlightRef.current = false
+          setBusy(false)
+        }
       }
     })()
+    return () => {
+      disposed = true
+      if (!applying && legacyMigrationRef.current === migrationKey)
+        legacyMigrationRef.current = ''
+    }
   }, [
     current?.option,
     current?.uid,
     current?.url,
+    busy,
+    manualBusy,
+    protectActiveConfig,
     mutateProfiles,
     refreshAll,
     syncExpiresAt,
@@ -2733,7 +2777,6 @@ const HomePage = () => {
       .catch(() => undefined)
       .finally(() => {
         setRuntimeBrand(getRuntimeBrand())
-        ensureDomesticApiDirect().catch(() => undefined)
         checkServerConnection().catch(() => undefined)
       })
     // 启动瞬间核心/系统代理可能未就绪，10 秒后快速复测一次，尽快纠正误报
@@ -2742,6 +2785,32 @@ const HomePage = () => {
     }, 10_000)
     return () => window.clearTimeout(quick)
   }, [checkServerConnection])
+
+  useEffect(() => {
+    if (protectActiveConfig || busy || manualBusy) return
+    let disposed = false
+    let applying = false
+    void ensureDomesticApiDirect(() => {
+      if (
+        disposed ||
+        protectActiveConfigRef.current ||
+        backgroundBusyRef.current ||
+        codeEntryActiveRef.current ||
+        refreshApplyInFlightRef.current
+      )
+        return false
+      applying = true
+      refreshApplyInFlightRef.current = true
+      return true
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        if (applying) refreshApplyInFlightRef.current = false
+      })
+    return () => {
+      disposed = true
+    }
+  }, [busy, manualBusy, protectActiveConfig])
 
   // 线路状态周期性重测：启动瞬间核心/系统代理可能未就绪导致误报「不通」，
   // 每 60 秒自动重探一轮，状态始终反映当前真实连通性。
@@ -2885,7 +2954,8 @@ const HomePage = () => {
           throw new Error('提取码身份已变化，已取消旧订阅检查')
       }
       const startupRefresh = !startupRefreshCompletedRef.current
-      if (startupRefresh) setStatus('正在更新订阅，获取最新节点...')
+      if (startupRefresh && !protectActiveConfigRef.current)
+        setStatus('正在更新订阅，获取最新节点...')
       try {
         const state = await updateState(currentCode, signal)
         assertAccountCurrent()
@@ -2919,6 +2989,9 @@ const HomePage = () => {
           remoteRevision: state.subscription_revision,
           localRevision: cachedRevision,
         })
+        // Keep the revision pending until the connection is stopped. Explicit
+        // server restrictions still follow the rejection path below.
+        if (protectActiveConfigRef.current) return
         if (expiryChanged) {
           refreshApplyInFlightRef.current = true
           setBusy(true)
@@ -3088,50 +3161,43 @@ const HomePage = () => {
     }
   }, [current?.uid, currentCode, managedAuthReady])
 
-  const updateCurrentSubscription = useLockFn(async (automatic = false) => {
+  const updateCurrentSubscription = useLockFn(async () => {
     if (!managedAuthReady) {
       setStatus('正在读取本机订阅，请稍后再更新')
-      if (!automatic)
-        setSubscriptionNotice({
-          id: Date.now(),
-          severity: 'info',
-          message: '正在读取本机订阅，请稍后再更新',
-        })
+      setSubscriptionNotice({
+        id: Date.now(),
+        severity: 'info',
+        message: '正在读取本机订阅，请稍后再更新',
+      })
       return
     }
-    if (automatic && codeEntryActiveRef.current) return
     if (!current?.uid) {
       setStatus('还没有可更新的订阅')
-      if (!automatic)
-        setSubscriptionNotice({
-          id: Date.now(),
-          severity: 'info',
-          message: '还没有可更新的订阅',
-        })
+      setSubscriptionNotice({
+        id: Date.now(),
+        severity: 'info',
+        message: '还没有可更新的订阅',
+      })
       return
     }
-    setBusy(true)
-    if (updateInFlightRef.current) {
+    if (updateInFlightRef.current || refreshApplyInFlightRef.current) {
       setStatus('订阅正在后台更新，请稍后再试')
-      if (!automatic)
-        setSubscriptionNotice({
-          id: Date.now(),
-          severity: 'info',
-          message: '订阅正在后台更新，请稍后再试',
-        })
-      setBusy(false)
+      setSubscriptionNotice({
+        id: Date.now(),
+        severity: 'info',
+        message: '订阅正在后台更新，请稍后再试',
+      })
       return
     }
     updateInFlightRef.current = true
     setBusy(true)
     setStatus('正在更新订阅，获取最新节点...')
     setSubscriptionRefreshing(true)
-    if (!automatic) setSubscriptionNotice(null)
+    setSubscriptionNotice(null)
     try {
       await refreshWithFeedback({
-        automatic,
+        automatic: false,
         notify: (feedback) => {
-          // eslint-disable-next-line @eslint-react/set-state-in-effect -- only manual clicks notify after awaiting the transaction; automatic refreshes stay silent.
           setSubscriptionNotice({ ...feedback, id: Date.now() })
         },
         refresh: async () => {
@@ -3154,8 +3220,8 @@ const HomePage = () => {
                 await syncExpiresAt(state.expires_at)
               }
               result = await updateManagedProfile(remoteVersion, {
-                force: !automatic,
-                renewCredentials: !automatic,
+                force: true,
+                renewCredentials: true,
                 suppressValidationNotice: true,
               })
               if (result === 'unmanaged') {
@@ -3208,16 +3274,11 @@ const HomePage = () => {
       // eslint-disable-next-line @eslint-react/set-state-in-effect -- external disconnect must close the connected workspace.
       setEditorState(null)
     }
-    if (disconnected && savedCode && current?.uid)
-      void updateCurrentSubscription(true)
-  }, [
-    busy,
-    running,
-    localWorkspace,
-    savedCode,
-    current?.uid,
-    updateCurrentSubscription,
-  ])
+    if (disconnected && currentCode && current?.uid) {
+      startupRefreshCompletedRef.current = false
+      subscriptionMonitorRef.current?.wake()
+    }
+  }, [busy, running, localWorkspace, currentCode, current?.uid])
 
   // ===== 手动配置管理：应对 web 断网无法导入订阅时，自行导入/切换/编辑本地配置 =====
   // 只展示用户真正的配置文件（远程订阅 / 本地配置），隐藏到期占位配置、全局 Merge

@@ -7,6 +7,12 @@ use anyhow::{Result, anyhow, bail};
 use clash_verge_logging::{Type, logging};
 use smartstring::alias::String;
 
+async fn defer_active_profile_update(uid: &String) -> bool {
+    let verge = Config::verge().await.latest_arc();
+    (verge.enable_system_proxy.unwrap_or(false) || verge.enable_tun_mode.unwrap_or(false))
+        && Config::profiles().await.latest_arc().is_current_profile_index(uid)
+}
+
 async fn should_update_profile(uid: &String, ignore_auto_update: bool) -> Result<Option<(String, Option<PrfOption>)>> {
     let profiles = Config::profiles().await;
     let profiles = profiles.latest_arc();
@@ -41,19 +47,15 @@ async fn should_update_profile(uid: &String, ignore_auto_update: bool) -> Result
     }
 }
 
-async fn perform_profile_update(
+async fn download_profile_update(
     uid: &String,
     url: &String,
     opt: Option<&PrfOption>,
     option: Option<&PrfOption>,
     is_mannual_trigger: bool,
-) -> Result<bool> {
+) -> Result<(PrfItem, bool)> {
     logging!(info, Type::Config, "[订阅更新] 开始下载新的订阅内容");
     let mut merged_opt = PrfOption::merge(opt, option);
-    let is_current = {
-        let profiles = Config::profiles().await;
-        profiles.latest_arc().is_current_profile_index(uid)
-    };
     let profiles = Config::profiles().await;
     let profiles_arc = profiles.latest_arc();
     let profile_name = profiles_arc
@@ -64,10 +66,8 @@ async fn perform_profile_update(
     let mut last_err;
 
     match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
-        Ok(mut item) => {
-            logging!(info, Type::Config, "[订阅更新] 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
-            return Ok(is_current);
+        Ok(item) => {
+            return Ok((item, false));
         }
         Err(err) => {
             logging!(
@@ -84,12 +84,9 @@ async fn perform_profile_update(
     merged_opt.get_or_insert_with(PrfOption::default).with_proxy = Some(false);
 
     match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
-        Ok(mut item) => {
-            logging!(info, Type::Config, "[订阅更新] 使用 Clash代理 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
-            handle::Handle::notice_message("update_with_clash_proxy", profile_name);
+        Ok(item) => {
             drop(last_err);
-            return Ok(is_current);
+            return Ok((item, true));
         }
         Err(err) => {
             logging!(
@@ -106,12 +103,9 @@ async fn perform_profile_update(
     merged_opt.get_or_insert_with(PrfOption::default).with_proxy = Some(true);
 
     match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
-        Ok(mut item) => {
-            logging!(info, Type::Config, "[订阅更新] 使用 系统代理 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
-            handle::Handle::notice_message("update_with_clash_proxy", profile_name);
+        Ok(item) => {
             drop(last_err);
-            return Ok(is_current);
+            return Ok((item, true));
         }
         Err(err) => {
             logging!(
@@ -137,6 +131,13 @@ pub async fn update_profile(
     ignore_auto_update: bool,
     is_mannual_trigger: bool,
 ) -> Result<()> {
+    // The timer respects auto-update settings; explicit callers may apply a
+    // profile immediately even while connected.
+    let automatic = !ignore_auto_update;
+    if automatic && defer_active_profile_update(uid).await {
+        logging!(info, Type::Config, "Deferring timer update for the connected profile {uid}");
+        return Ok(());
+    }
     logging!(info, Type::Config, "[订阅更新] 开始更新订阅 {}", uid);
     let url_opt = should_update_profile(uid, ignore_auto_update).await?;
     let previous_profile = if url_opt.is_some() {
@@ -148,9 +149,13 @@ pub async fn update_profile(
     };
 
     let should_refresh = match url_opt {
-        Some((url, opt)) => match perform_profile_update(uid, &url, opt.as_ref(), option, is_mannual_trigger).await {
-            Ok(is_current) => is_current && auto_refresh,
-            Err(error) => {
+        Some((url, opt)) => {
+            let (mut item, used_fallback) =
+                download_profile_update(uid, &url, opt.as_ref(), option, is_mannual_trigger).await?;
+            if automatic && defer_active_profile_update(uid).await {
+                return Ok(());
+            }
+            if let Err(error) = profiles_draft_update_item_safe(uid, &mut item).await {
                 if let Some((profile, content)) = previous_profile.as_ref()
                     && let Err(restore_error) = restore_profile_update(uid, profile, content).await
                 {
@@ -158,46 +163,51 @@ pub async fn update_profile(
                 }
                 return Err(error);
             }
-        },
+            logging!(info, Type::Config, "[订阅更新] 更新订阅配置成功");
+            if used_fallback {
+                let profile_name = previous_profile
+                    .as_ref()
+                    .and_then(|(profile, _)| profile.name.clone())
+                    .unwrap_or_else(|| String::from("UnKnown Profile"));
+                handle::Handle::notice_message("update_with_clash_proxy", profile_name);
+            }
+            auto_refresh && Config::profiles().await.latest_arc().is_current_profile_index(uid)
+        }
         None => auto_refresh,
     };
 
-    if should_refresh {
+    if should_refresh && (!automatic || !defer_active_profile_update(uid).await) {
         logging!(info, Type::Config, "[订阅更新] 更新内核配置");
-        match CoreManager::global().update_config_forced().await {
-            Ok(outcome) if outcome.is_valid() => {
-                logging!(info, Type::Config, "[订阅更新] 更新成功");
-                handle::Handle::refresh_clash();
-            }
-            Ok(outcome) => {
-                let message = outcome.to_string();
-                logging!(error, Type::Config, "[订阅更新] 更新失败: {}", message);
-                if is_mannual_trigger {
-                    handle::Handle::notice_message("update_failed", message.clone());
-                }
-                if let Some((profile, content)) = previous_profile.as_ref()
-                    && let Err(error) = restore_profile_update(uid, profile, content).await
-                {
-                    bail!("{message}; 更新前订阅恢复失败: {error}");
-                }
-                bail!(message);
-            }
-            Err(err) => {
-                logging!(error, Type::Config, "[订阅更新] 更新失败: {}", err);
-                if is_mannual_trigger {
-                    handle::Handle::notice_message("update_failed", format!("{err}"));
-                }
-                if let Some((profile, content)) = previous_profile.as_ref()
-                    && let Err(restore_error) = restore_profile_update(uid, profile, content).await
-                {
-                    return Err(anyhow!("{err}; 更新前订阅恢复失败: {restore_error}"));
-                }
-                return Err(err);
-            }
-        }
+        apply_profile_update(uid, previous_profile.as_ref(), is_mannual_trigger).await?;
     }
 
     Ok(())
+}
+
+async fn apply_profile_update(
+    uid: &String,
+    previous_profile: Option<&(PrfItem, String)>,
+    notify_failure: bool,
+) -> Result<()> {
+    let error = match CoreManager::global().update_config_forced().await {
+        Ok(outcome) if outcome.is_valid() => {
+            logging!(info, Type::Config, "[订阅更新] 更新成功");
+            handle::Handle::refresh_clash();
+            return Ok(());
+        }
+        Ok(outcome) => anyhow!("{}", outcome),
+        Err(error) => error,
+    };
+    logging!(error, Type::Config, "[订阅更新] 更新失败: {}", error);
+    if notify_failure {
+        handle::Handle::notice_message("update_failed", error.to_string());
+    }
+    if let Some((profile, content)) = previous_profile
+        && let Err(restore_error) = restore_profile_update(uid, profile, content).await
+    {
+        return Err(anyhow!("{error}; 更新前订阅恢复失败: {restore_error}"));
+    }
+    Err(error)
 }
 
 async fn restore_profile_update(uid: &String, profile: &PrfItem, content: &String) -> Result<()> {
