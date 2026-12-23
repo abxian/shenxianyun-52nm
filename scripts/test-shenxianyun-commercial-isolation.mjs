@@ -23,7 +23,8 @@ test('preserves installed Wuai identity and updater signature while retaining co
   )
 })
 test('official APIs and profile recognition stay bound to52nm', () => {
-  assert.equal(profile['api.domestic.base'], 'https://api.52nm.de:5443')
+  assert.equal(profile['api.domestic.base'], 'https://api.010199.xyz:5443')
+  assert.ok(!profile['api.bases'].includes('sxy-api.010199.xyz'))
   assert.match(
     read('src/services/endpoint-resolver.ts'),
     /DOMAIN_PROFILE\.apiBases/,
